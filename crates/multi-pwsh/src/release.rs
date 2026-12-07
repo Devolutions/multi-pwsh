@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
@@ -6,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 
 use crate::error::{MultiPwshError, Result};
+use crate::http::new_agent;
 use crate::platform::{HostArch, HostOs};
 use crate::versions::{is_current_lts_version, MajorMinor, VersionSelector};
 
@@ -45,7 +47,7 @@ impl ReleaseClient {
             .filter(|token| !token.trim().is_empty())
             .map(|token| format!("Bearer {}", token));
 
-        let http = ureq::AgentBuilder::new().build();
+        let http = new_agent();
 
         Ok(ReleaseClient {
             http,
@@ -96,15 +98,16 @@ impl ReleaseClient {
             let mut request = self
                 .http
                 .get(&url)
-                .set("Accept", "application/vnd.github.v3+json")
-                .set("User-Agent", "multi-pwsh");
+                .header("Accept", "application/vnd.github.v3+json")
+                .header("User-Agent", "multi-pwsh");
 
             if let Some(value) = self.authorization_header.as_deref() {
-                request = request.set("Authorization", value);
+                request = request.header("Authorization", value);
             }
 
             let response = request.call()?;
-            let body = response.into_string()?;
+            let mut body = String::new();
+            response.into_body().into_reader().read_to_string(&mut body)?;
             let mut page_releases: Vec<GithubRelease> = serde_json::from_str(&body)?;
 
             if page_releases.is_empty() {

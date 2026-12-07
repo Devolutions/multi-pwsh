@@ -1,5 +1,6 @@
 mod aliases;
 mod error;
+mod http;
 mod install;
 mod layout;
 mod mcp;
@@ -30,6 +31,9 @@ use aliases::{
     AliasSelector, PWSH_ALIAS, PWSH_LTS_ALIAS, PWSH_PREVIEW_ALIAS,
 };
 use error::{MultiPwshError, Result};
+#[cfg(test)]
+use http::new_agent;
+use http::new_agent_with_timeouts;
 use install::{copy_asset_to_path, ensure_installed, validate_archive_checksum, ChecksumSource};
 use layout::{path_env_var, InstallLayout};
 use package::{
@@ -1902,9 +1906,10 @@ fn remote_venv_display_url(url: &str) -> String {
     }
 }
 
-fn response_etag(response: &ureq::Response) -> Option<String> {
-    response
-        .header("ETag")
+fn response_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
+    headers
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
@@ -1917,8 +1922,8 @@ fn is_retryable_remote_venv_http_status(status: u16) -> bool {
 fn is_retryable_remote_venv_download_error(error: &MultiPwshError) -> bool {
     match error {
         MultiPwshError::Http(error) => match error.as_ref() {
-            ureq::Error::Status(status, _) => is_retryable_remote_venv_http_status(*status),
-            ureq::Error::Transport(_) => true,
+            ureq::Error::StatusCode(status) => is_retryable_remote_venv_http_status(*status),
+            _ => true,
         },
         MultiPwshError::Io(_) => true,
         _ => false,
@@ -1954,14 +1959,14 @@ fn download_remote_venv_archive_with_retry(
 
     for attempt in 1..=retries {
         let result = (|| -> Result<RemoteVenvDownload> {
-            let mut request = http.get(url).set("User-Agent", "multi-pwsh");
+            let mut request = http.get(url).header("User-Agent", "multi-pwsh");
             if let Some(cached) = cached {
-                request = request.set("If-None-Match", &cached.etag);
+                request = request.header("If-None-Match", &cached.etag);
             }
 
             let response = match request.call() {
                 Ok(response) => response,
-                Err(ureq::Error::Status(304, _)) => {
+                Err(ureq::Error::StatusCode(304)) => {
                     let Some(cached) = cached else {
                         return Err(MultiPwshError::Archive(
                             "server returned 304 for a remote venv archive without a cached copy".to_string(),
@@ -1976,7 +1981,7 @@ fn download_remote_venv_archive_with_retry(
                 Err(error) => return Err(error.into()),
             };
 
-            if response.status() == 304 {
+            if response.status().as_u16() == 304 {
                 let Some(cached) = cached else {
                     return Err(MultiPwshError::Archive(
                         "server returned 304 for a remote venv archive without a cached copy".to_string(),
@@ -1989,8 +1994,8 @@ fn download_remote_venv_archive_with_retry(
                 });
             }
 
-            let etag = response_etag(&response);
-            let mut response_reader = response.into_reader();
+            let etag = response_etag(response.headers());
+            let mut response_reader = response.into_body().into_reader();
             let mut file = fs::File::create(download_path)?;
             io::copy(&mut response_reader, &mut file)?;
             file.flush()?;
@@ -2034,10 +2039,7 @@ fn download_remote_venv_archive(url: &str, cache_root: &Path, temp_dir: &Path) -
     }
     let cached = cached_remote_venv_archive(&cache_dir, &metadata, url);
     let download_path = temp_dir.join("venv.zip");
-    let http = ureq::AgentBuilder::new()
-        .timeout_connect(VENV_DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout_read(VENV_DOWNLOAD_READ_TIMEOUT)
-        .build();
+    let http = new_agent_with_timeouts(Some(VENV_DOWNLOAD_CONNECT_TIMEOUT), Some(VENV_DOWNLOAD_READ_TIMEOUT));
 
     let download = download_remote_venv_archive_with_retry(&http, url, &download_path, cached.as_ref(), 8)?;
     let Some(etag) = download.etag.as_deref() else {
@@ -4844,7 +4846,7 @@ mod tests {
 
         let downloaded_archive_path = temp_dir.path().join("downloaded.zip");
         let imported_venv_dir = temp_dir.path().join("imported");
-        let http = ureq::AgentBuilder::new().build();
+        let http = new_agent();
 
         download_remote_venv_archive_with_retry(&http, &url, &downloaded_archive_path, None, 1).unwrap();
         import_virtual_environment_from_archive(&imported_venv_dir, &downloaded_archive_path).unwrap();
@@ -4899,9 +4901,11 @@ mod tests {
         server_handle.join().unwrap();
 
         assert!(first_request.starts_with("GET /venv.zip HTTP/1.1"));
-        assert!(!first_request.contains("\r\nIf-None-Match:"));
+        assert!(!first_request.to_ascii_lowercase().contains("\r\nif-none-match:"));
         assert!(second_request.starts_with("GET /venv.zip HTTP/1.1"));
-        assert!(second_request.contains("\r\nIf-None-Match: \"v1\"\r\n"));
+        assert!(second_request
+            .to_ascii_lowercase()
+            .contains("\r\nif-none-match: \"v1\"\r\n"));
         assert_eq!(second_download.archive_path, first_download.archive_path);
         assert_eq!(
             first_download.archive_path.file_name().and_then(OsStr::to_str),
@@ -4966,7 +4970,7 @@ mod tests {
     #[test]
     fn remote_venv_download_reports_http_status_failures() {
         let temp_dir = TempDir::new().unwrap();
-        let http = ureq::AgentBuilder::new().build();
+        let http = new_agent();
 
         for status in [401, 404, 500] {
             let destination = temp_dir.path().join(format!("status-{}.zip", status));

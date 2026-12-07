@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use ureq::Agent;
 
 use crate::error::{MultiPwshError, Result};
+#[cfg(test)]
+use crate::http::new_agent;
 use crate::layout::InstallLayout;
 use crate::platform::HostOs;
 use crate::release::{AssetSource, ResolvedRelease};
@@ -99,8 +101,8 @@ fn download_with_retry(http: &Agent, url: &str, destination: &Path, retries: usi
 
     for attempt in 1..=retries {
         let result = (|| -> Result<()> {
-            let response = http.get(url).set("User-Agent", "multi-pwsh").call()?;
-            let mut response_reader = response.into_reader();
+            let response = http.get(url).header("User-Agent", "multi-pwsh").call()?;
+            let mut response_reader = response.into_body().into_reader();
             let mut file = File::create(destination)?;
             io::copy(&mut response_reader, &mut file)?;
             file.flush()?;
@@ -127,8 +129,8 @@ fn download_text_with_retry(http: &Agent, url: &str, retries: usize) -> Result<S
 
     for attempt in 1..=retries {
         let result = (|| -> Result<String> {
-            let response = http.get(url).set("User-Agent", "multi-pwsh").call()?;
-            let mut reader = response.into_reader();
+            let response = http.get(url).header("User-Agent", "multi-pwsh").call()?;
+            let mut reader = response.into_body().into_reader();
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes)?;
             decode_checksum_text(&bytes)
@@ -601,7 +603,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = ureq::AgentBuilder::new().build();
+        let http = new_agent();
         let release = ResolvedRelease {
             version: semver::Version::parse("7.4.13").unwrap(),
             asset_name: "PowerShell-7.4.13-win-x64.zip".to_string(),
@@ -619,7 +621,7 @@ mod tests {
 
     #[test]
     fn load_checksum_text_requires_release_asset_for_default_source() {
-        let http = ureq::AgentBuilder::new().build();
+        let http = new_agent();
         let release = ResolvedRelease {
             version: semver::Version::parse("7.4.13").unwrap(),
             asset_name: "PowerShell-7.4.13-win-x64.zip".to_string(),

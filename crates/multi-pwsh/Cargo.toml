@@ -13,7 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 thiserror = "1.0"
-ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "platform-verifier"] }
+rustls = { version = "0.23.48", features = ["prefer-post-quantum"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 semver = "1.0"
